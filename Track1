@@ -1,0 +1,281 @@
+// LoadAnalyzer - Program.cs
+// .NET 8 Minimal API that tracks user access counts and performs periodic load analysis.
+
+using System.Collections.Concurrent;
+using System.Text.Json;
+using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Http;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Logging;
+using System.Threading.Channels;
+
+var builder = WebApplication.CreateBuilder(args);
+builder.Services.AddSingleton<MetricStore>();
+builder.Services.AddHostedService<BackgroundLoadAnalyzer>();
+builder.Services.AddEndpointsApiExplorer();
+builder.Services.AddSwaggerGen();
+
+var app = builder.Build();
+app.UseSwagger();
+app.UseSwaggerUI();
+
+// Insert access-tracking middleware early in pipeline
+app.UseMiddleware<AccessTrackingMiddleware>();
+
+app.MapGet("/", () => Results.Ok("Hello from LoadAnalyzer!"));
+
+// An endpoint to get current metrics snapshot
+app.MapGet("/metrics/snapshot", (MetricStore store) => Results.Json(store.GetSnapshot()));
+
+// Endpoint to get last analysis report
+app.MapGet("/metrics/report", (MetricStore store) => Results.Json(store.GetLastReport()));
+
+// Example endpoint to simulate load
+app.MapGet("/simulate/{n:int}", async (int n) =>
+{
+    // simple CPU-bound task simulation
+    for (int i = 0; i < n; i++)
+    {
+        Math.Sqrt(i * 3.1415);
+    }
+    return Results.Ok(new { simulated = n });
+});
+
+app.Run();
+
+// -----------------------------
+// Access tracking middleware
+// -----------------------------
+public class AccessTrackingMiddleware
+{
+    private readonly RequestDelegate _next;
+    private readonly MetricStore _store;
+    private readonly ILogger<AccessTrackingMiddleware> _logger;
+
+    public AccessTrackingMiddleware(RequestDelegate next, MetricStore store, ILogger<AccessTrackingMiddleware> logger)
+    {
+        _next = next;
+        _store = store;
+        _logger = logger;
+    }
+
+    public async Task InvokeAsync(HttpContext context)
+    {
+        var path = context.Request.Path.ToString().ToLowerInvariant();
+        var timestamp = DateTime.UtcNow;
+
+        // record the hit
+        _store.RecordHit(path, timestamp);
+
+        // continue pipeline
+        await _next(context);
+    }
+}
+
+// -----------------------------
+// Metric storage
+// -----------------------------
+public class MetricStore
+{
+    // store counts per minute-window per path
+    private readonly ConcurrentDictionary<string, ConcurrentDictionary<long, int>> _counts = new();
+
+    // last generated analysis report (thread-safe swap)
+    private volatile AnalysisReport _lastReport = new AnalysisReport { GeneratedAtUtc = DateTime.UtcNow };
+
+    public void RecordHit(string path, DateTime utc)
+    {
+        var minute = ToMinuteBucket(utc);
+        var perPath = _counts.GetOrAdd(path, _ => new ConcurrentDictionary<long, int>());
+        perPath.AddOrUpdate(minute, 1, (_, old) => old + 1);
+    }
+
+    public Dictionary<string, Dictionary<string, int>> GetSnapshot()
+    {
+        // return a copy for read-only usage (string key: path, inner key: minute timestamp)
+        var result = new Dictionary<string, Dictionary<string, int>>();
+        foreach (var kv in _counts)
+        {
+            var inner = new Dictionary<string, int>();
+            foreach (var pair in kv.Value)
+            {
+                // convert minute bucket (unix minutes) back to ISO minute string
+                var dt = DateTimeOffset.FromUnixTimeSeconds(pair.Key * 60).UtcDateTime;
+                inner[dt.ToString("yyyy-MM-ddTHH:mmZ")] = pair.Value;
+            }
+            result[kv.Key] = inner;
+        }
+        return result;
+    }
+
+    public void PruneOlderThanMinutes(int minutes)
+    {
+        var cutoff = ToMinuteBucket(DateTime.UtcNow.AddMinutes(-minutes));
+        foreach (var kv in _counts)
+        {
+            foreach (var key in kv.Value.Keys)
+            {
+                if (key < cutoff)
+                    kv.Value.TryRemove(key, out _);
+            }
+        }
+    }
+
+    public void SetReport(AnalysisReport report) => _lastReport = report;
+    public AnalysisReport GetLastReport() => _lastReport;
+
+    private static long ToMinuteBucket(DateTime utc) => new DateTimeOffset(utc).ToUnixTimeSeconds() / 60;
+}
+
+// -----------------------------
+// Analysis report model
+// -----------------------------
+public record AnalysisReport
+{
+    public DateTime GeneratedAtUtc { get; init; }
+    public string Summary { get; init; } = string.Empty;
+    public Dictionary<string, object> Details { get; init; } = new();
+}
+
+// -----------------------------
+// Background analyzer (performs periodic analysis using "AI techniques")
+// -----------------------------
+public class BackgroundLoadAnalyzer : BackgroundService
+{
+    private readonly MetricStore _store;
+    private readonly ILogger<BackgroundLoadAnalyzer> _logger;
+    private readonly TimeSpan _interval = TimeSpan.FromSeconds(30); // run frequently in demo
+
+    public BackgroundLoadAnalyzer(MetricStore store, ILogger<BackgroundLoadAnalyzer> logger)
+    {
+        _store = store;
+        _logger = logger;
+    }
+
+    protected override async Task ExecuteAsync(CancellationToken stoppingToken)
+    {
+        _logger.LogInformation("BackgroundLoadAnalyzer started");
+        while (!stoppingToken.IsCancellationRequested)
+        {
+            try
+            {
+                await Task.Delay(_interval, stoppingToken);
+                await AnalyzeAsync(stoppingToken);
+                // keep the metric store bounded
+                _store.PruneOlderThanMinutes(60);
+            }
+            catch (TaskCanceledException) { }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex, "Error during load analysis");
+            }
+        }
+        _logger.LogInformation("BackgroundLoadAnalyzer stopping");
+    }
+
+    private Task AnalyzeAsync(CancellationToken ct)
+    {
+        // 1) gather recent 10-minute aggregated counts per path
+        var snapshot = _store.GetSnapshot();
+
+        // convert snapshot to a time series per path (last N minutes)
+        var now = DateTime.UtcNow;
+        var lastN = 10; // last 10 minutes
+        var minutes = Enumerable.Range(0, lastN).Select(i => now.AddMinutes(-i)).Reverse().ToArray();
+
+        var pathSeries = new Dictionary<string, int[]>();
+        foreach (var path in snapshot.Keys)
+        {
+            var series = new int[lastN];
+            for (int i = 0; i < lastN; i++)
+            {
+                var bucketKey = minutes[i].ToString("yyyy-MM-ddTHH:mmZ");
+                if (snapshot[path].TryGetValue(bucketKey, out var v)) series[i] = v;
+                else series[i] = 0;
+            }
+            pathSeries[path] = series;
+        }
+
+        // 2) For each path compute simple stats and flag spikes/anomalies
+        var details = new Dictionary<string, object>();
+        foreach (var kv in pathSeries)
+        {
+            var path = kv.Key;
+            var series = kv.Value.Select(x => (double)x).ToArray();
+            var avg = series.Average();
+            var sd = StdDev(series);
+            var latest = series.Last();
+            var z = sd == 0 ? 0 : (latest - avg) / sd;
+            var isSpike = Math.Abs(z) > 3; // simple z-score threshold
+
+            details[path] = new
+            {
+                recent = series,
+                average = avg,
+                stddev = sd,
+                latest = latest,
+                zscore = z,
+                spike = isSpike
+            };
+        }
+
+        // 3) Build a report summarizing hot paths and overall load
+        var hotPaths = details.Where(d => ((JsonElementToDynamic(d.Value) as dynamic)?.spike) == true)
+            .Select(d => d.Key).ToArray();
+
+        var report = new AnalysisReport
+        {
+            GeneratedAtUtc = DateTime.UtcNow,
+            Summary = hotPaths.Length > 0 ? $"{hotPaths.Length} path(s) show spike behavior" : "No spikes detected",
+            Details = new Dictionary<string, object>
+            {
+                ["perPath"] = details,
+                ["hotPaths"] = hotPaths,
+                ["analyzedMinutes"] = lastN
+            }
+        };
+
+        _store.SetReport(report);
+        _logger.LogInformation("Analysis generated: {summary}", report.Summary);
+
+        // 4) (Optional) Here you can call an external AI service or ML model.
+        // For example: send the aggregated time-series to a model that predicts capacity needs
+        // or use ML.NET / ONNX to run a trained predictor. That call is left as an exercise
+        // and stub below (AnalyzeWithExternalAiAsync).
+
+        return Task.CompletedTask;
+    }
+
+    private static double StdDev(double[] vals)
+    {
+        if (vals.Length == 0) return 0;
+        var avg = vals.Average();
+        var variance = vals.Select(v => (v - avg) * (v - avg)).Average();
+        return Math.Sqrt(variance);
+    }
+
+    // helper to turn anonymous object into dynamic-like object for LINQ checks
+    private static object JsonElementToDynamic(object obj)
+    {
+        // simple pass-through since we constructed details with anonymous types
+        return obj!;
+    }
+
+    // Example stub showing where to call external AI/ML
+    private Task AnalyzeWithExternalAiAsync(Dictionary<string, int[]> seriesData, CancellationToken ct)
+    {
+        // Example approaches:
+        // - Use ML.NET: train a time-series forecasting model on historical traffic and predict horizon.
+        // - Use an external LLM: send summarized metrics and ask for capacity recommendations.
+        // - Use an ONNX model for forecasting.
+
+        // NOTE: Do not put secrets directly into code. Use secret stores or environment variables.
+
+        return Task.CompletedTask;
+    }
+}
+
+// -----------------------------
+// End of file
+// -----------------------------
